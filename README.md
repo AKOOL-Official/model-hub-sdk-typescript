@@ -29,7 +29,10 @@ endpoints with no local model cache and no public-catalog fallback.
 
 Inspect schemas before calling `pricing.preview({modelId, input})` and
 `tasks.create({modelId, input, requestId})`. Save a unique request ID before submission.
-For recovery reuse the same ID and identical input. `tasks.get(taskUuid)` queries once;
+On an uncertain submission, `SubmissionUnknownError.idempotencyKey` holds the key for recovery.
+Reuse it with the same API key and input within the advertised retention window. The SDK uses
+`Idempotency-Key` when advertised and bounds automatic retries to that window (up to 30 minutes).
+A backend without submission deduplication receives a single POST. Use the server-returned task ID for reads. `tasks.get(taskUuid)` queries once;
 `tasks.wait(taskUuid, {timeoutMs, signal})` waits without cancelling the backend task.
 `run({...createOptions, timeoutMs, signal})` submits and waits. Handle
 `SubmissionUnknownError`, `TaskFailedError`, `TaskCancelledError` and

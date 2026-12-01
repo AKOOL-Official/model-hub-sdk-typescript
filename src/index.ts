@@ -31,12 +31,14 @@ export class UnsupportedCapabilityError extends ModelHubError {}
 export class ProtocolError extends ModelHubError {}
 export class SubmissionUnknownError extends ModelHubError {
   candidateTaskUuid?: string;
+  idempotencyKey?: string;
   constructor(
     message: string,
-    options: ErrorOptions & { candidateTaskUuid?: string },
+    options: ErrorOptions & { candidateTaskUuid?: string; idempotencyKey?: string },
   ) {
     super(message, options);
     this.candidateTaskUuid = options.candidateTaskUuid;
+    this.idempotencyKey = options.idempotencyKey;
   }
 }
 export class TaskError extends ModelHubError {
@@ -84,7 +86,8 @@ export interface Page<T> {
 export interface Capabilities {
   contractVersion?: string;
   runIdempotencyV1: boolean;
-  idempotencyHeader?: string;
+  idempotencyHeader?: string | null;
+  idempotencyRetentionSeconds?: number | null;
   taskReadApiKeyScope?: boolean;
   uploadsApiKey?: boolean;
   pricePreviewPreparedInput?: boolean;
@@ -560,20 +563,26 @@ class Tasks {
     signal,
   }: CreateOptions): Promise<TaskSubmission> {
     const path = "run/" + safeId(modelId, true);
-    safeId(requestId);
+    if (typeof requestId !== "string" || !/^[!-~]{1,128}$/.test(requestId))
+      throw new Error("Invalid submission key");
     if (!object(input)) throw new Error("input must be a JSON object");
-    const headers: Record<string, string> = { "X-Request-Id": requestId };
     const capabilities = await this.client.capabilities();
-    const canRetry =
-      capabilities.runIdempotencyV1 &&
-      capabilities.idempotencyHeader === "X-Request-Id";
+    const advertised = capabilities.runIdempotencyV1 && capabilities.idempotencyHeader;
+    const header = advertised === "Idempotency-Key" || advertised === "X-Request-Id"
+      ? advertised : undefined;
+    if (header !== "Idempotency-Key") safeId(requestId);
+    const retention = capabilities.idempotencyRetentionSeconds
+      ?? (header === "X-Request-Id" ? 1800 : 0);
+    const windowSeconds = header && Number.isSafeInteger(retention) ? Math.min(1800, retention) : 0;
+    const headers = { [header ?? "X-Request-Id"]: requestId };
     signal?.throwIfAborted();
     try {
       return submission(
         await this.client.request("POST", path, {
           body: { input, webhook_url: webhookUrl ?? null },
           headers,
-          retry: canRetry,
+          retry: windowSeconds > 0,
+          deadline: windowSeconds > 0 ? performance.now() + windowSeconds * 1000 : undefined,
           signal,
         }),
       );
@@ -596,12 +605,14 @@ class Tasks {
           {
             statusCode: e.statusCode,
             code: "submission_unknown",
-            requestId: e.requestId ?? requestId,
+            requestId: e.requestId,
+            idempotencyKey: requestId,
+            retryAfter: e.retryAfter,
             details: e.details,
             candidateTaskUuid:
               object(e.details) && typeof e.details.task_uuid === "string"
                 ? e.details.task_uuid
-                : requestId,
+                : header === "X-Request-Id" ? requestId : undefined,
           },
         );
       }

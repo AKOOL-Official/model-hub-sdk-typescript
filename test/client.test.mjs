@@ -69,7 +69,7 @@ for (const modelId of [
   });
 }
 
-test("does not retry a non-idempotent POST and retains candidate ID", async () => {
+test("does not retry a non-idempotent POST or guess its task ID", async () => {
   let calls = 0;
   const sdk = client(async (url) => {
     if (url.pathname.endsWith("capabilities")) return respond({}, 404);
@@ -80,44 +80,65 @@ test("does not retry a non-idempotent POST and retains candidate ID", async () =
     sdk.tasks.create({ modelId: "m", input: {}, requestId: "original" }),
     (e) => {
       assert(e instanceof SubmissionUnknownError);
-      assert.equal(e.candidateTaskUuid, "original");
+      assert.equal(e.candidateTaskUuid, undefined);
+      assert.equal(e.idempotencyKey, "original");
       return true;
     },
   );
   assert.equal(calls, 1);
 });
 
-test("idempotent retry uses identical body and key", async () => {
-  const calls = [];
-  const sdk = client(async (url, init) => {
-    if (url.pathname.endsWith("capabilities"))
-      return respond({
-        run_idempotency_v1: true,
-        idempotency_header: "X-Request-Id",
-      });
-    calls.push(init);
-    if (calls.length === 1)
-      return respond({ error: { code: "idempotency_in_progress" } }, 409, {
-        "Retry-After": "0",
-      });
-    return respond({ task_uuid: "server-task", status: "pending" });
+for (const header of ["Idempotency-Key", "X-Request-Id"])
+  test(`idempotent retry uses identical body and ${header}`, async () => {
+    const calls = [];
+    const sdk = client(async (url, init) => {
+      if (url.pathname.endsWith("capabilities"))
+        return respond({
+          run_idempotency_v1: true,
+          idempotency_header: header,
+          idempotency_retention_seconds: 1800,
+        });
+      calls.push(init);
+      if (calls.length === 1)
+        return respond({ error: { code: "idempotency_in_progress" } }, 409, {
+          "Retry-After": "0",
+        });
+      return respond({ task_uuid: "server-task", status: "pending" });
+    });
+    assert.equal(
+      (
+        await sdk.tasks.create({
+          modelId: "m",
+          input: { prompt: "x" },
+          requestId: "order-1",
+        })
+      ).taskUuid,
+      "server-task",
+    );
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0].body, calls[1].body);
+    assert.deepEqual(calls.map((c) => c.headers[header]), ["order-1", "order-1"]);
   });
-  assert.equal(
-    (
-      await sdk.tasks.create({
-        modelId: "m",
-        input: { prompt: "x" },
-        requestId: "order-1",
-      })
-    ).taskUuid,
-    "server-task",
-  );
-  assert.equal(calls.length, 2);
-  assert.equal(calls[0].body, calls[1].body);
-  assert.equal(
-    calls[0].headers["X-Request-Id"],
-    calls[1].headers["X-Request-Id"],
-  );
+
+test("retry delay cannot extend the submission window", async () => {
+  const sent = [];
+  const sdk = client(async (_url, init) => {
+    if (init.method === "GET") return respond({
+      run_idempotency_v1: true, idempotency_header: "Idempotency-Key",
+      idempotency_retention_seconds: 1,
+    });
+    sent.push(init.headers["Idempotency-Key"]);
+    return respond({ error: { code: "idempotency_in_progress" } }, 409,
+      { "Retry-After": "2", "X-Request-Id": "trace" });
+  });
+  await assert.rejects(sdk.tasks.create({ modelId: "m", input: {} }), e => {
+    assert(e instanceof SubmissionUnknownError);
+    assert.equal(sent.length, 1);
+    assert.equal(e.idempotencyKey, sent[0]);
+    assert.equal(e.requestId, "trace");
+    assert.equal(e.candidateTaskUuid, undefined);
+    return true;
+  });
 });
 
 test("legacy capabilities allow a single POST without automatic retries", async () => {
